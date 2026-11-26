@@ -8657,6 +8657,29 @@ struct Presenter {
     panel: panel::Panel,
 }
 
+/// The times between presents over the last 5 s: their median, 95th and
+/// 99th percentiles, the longest, and how many were over 50 and 100 ms (a
+/// frame rate's steadiness, which the averages of the frame-rate line hide).
+#[cfg(feature = "diagnostics")]
+fn frame_times_line(mut ms: Vec<f32>) {
+    if ms.is_empty() {
+        return;
+    }
+    ms.sort_by(f32::total_cmp);
+    let at = |q: f32| ms[((ms.len() - 1) as f32 * q).round() as usize];
+    let over = |limit: f32| ms.iter().filter(|&&m| m > limit).count();
+    tracing::info!(
+        "frame times over the last 5 s: {} frames, median {:.1} ms, p95 {:.1}, p99 {:.1}, longest {:.1}; {} over 50 ms, {} over 100 ms",
+        ms.len(),
+        at(0.5),
+        at(0.95),
+        at(0.99),
+        ms[ms.len() - 1],
+        over(50.0),
+        over(100.0)
+    );
+}
+
 /// The frame rate, shown in the window's caption every second and logged
 /// every few seconds.
 struct Meter {

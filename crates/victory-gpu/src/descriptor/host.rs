@@ -112,6 +112,7 @@ impl Made {
 }
 
 pub(crate) struct HostHeap {
+    id: usize,
     pub(crate) buffer_sweep: Mutex<crate::draw::BufferSweep>,
     pub(crate) buffer_frame: std::sync::atomic::AtomicU64,
     pub(crate) heap: ID3D12DescriptorHeap,
@@ -270,7 +271,7 @@ static RESHOWN_AFTER: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 struct Flip {
     /// The submission to wait for.
     after: u64,
-    /// The heap (its address), the slot, where its record is and which
+    /// The heap ID, the slot, where its record is and which
     /// record it was.
     heap: usize,
     index: u32,
@@ -424,7 +425,23 @@ fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Res
     Some(texture.clone())
 }
 
-static FLIPS: Mutex<Vec<Flip>> = Mutex::new(Vec::new());
+static FLIPS: Mutex<std::collections::BTreeMap<usize, Vec<Flip>>> = Mutex::new(std::collections::BTreeMap::new());
+
+fn queue_flip(flip: Flip) {
+    let mut live = FLIPS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(pending) = live.get_mut(&flip.heap) {
+        pending.push(flip);
+    }
+}
+
+impl Drop for HostHeap {
+    fn drop(&mut self) {
+        FLIPS.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.id);
+        let mut pending = PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
+        pending.retain(|entry| entry.flip.heap != self.id);
+        PENDING_LIST_COUNT.store(pending.len(), std::sync::atomic::Ordering::Release);
+    }
+}
 
 /// Deferred slot flips recorded into an open or not-yet-submitted command
 /// list (`HostHeap::flip`), tracked so a one-shot decoration bake draw can
@@ -1598,7 +1615,12 @@ impl HostHeap {
                 Some((buffer, gpu, data as usize))
             })
             .flatten();
+        static NEXT_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+        let relaxed = std::sync::atomic::Ordering::Relaxed;
+        let id = NEXT_ID.fetch_update(relaxed, relaxed, |id| id.checked_add(1)).expect("heap IDs exhausted");
+        FLIPS.lock().unwrap_or_else(|e| e.into_inner()).insert(id, Vec::new());
         let h = HostHeap {
+            id,
             buffer_sweep: Mutex::default(),
             buffer_frame: std::sync::atomic::AtomicU64::new(u64::MAX),
             heap,
@@ -2295,11 +2317,11 @@ impl HostHeap {
         if !self.show_later(index, handle, key) {
             return;
         }
-        let heap = std::ptr::from_ref(self) as usize;
+        let heap = self.id;
         let late = Some(crate::frame::current());
         job.then(move || {
             let flip = Flip { after: 0, heap, index, handle, key, late };
-            FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
+            queue_flip(flip);
         });
     }
 
@@ -2324,7 +2346,7 @@ impl HostHeap {
 
     fn flip(&self, list: &crate::host::HostList, index: u32, handle: u64, key: u64, late: Option<u64>) {
         use std::sync::atomic::Ordering::{Relaxed, Release};
-        let heap = std::ptr::from_ref(self) as usize;
+        let heap = self.id;
         let id = NEXT_PENDING_FLIP.fetch_add(1, Relaxed);
         let origin = (std::ptr::from_ref(list) as usize, list.epoch());
         {
@@ -2356,7 +2378,7 @@ impl HostHeap {
                 return;
             };
             flip.after = crate::host::submissions().0;
-            FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
+            queue_flip(flip);
         });
     }
 
@@ -2364,7 +2386,7 @@ impl HostHeap {
     /// settling in-flight GPU submissions before exposing real textures to a
     /// one-shot decoration bake draw.
     pub(crate) fn needs_gpu_settle_for_bake(&self) -> bool {
-        let own = std::ptr::from_ref(self) as usize;
+        let own = self.id;
         let finished = crate::host::submissions().1;
         if PENDING_LIST_COUNT.load(std::sync::atomic::Ordering::Acquire) > 0 {
             let pending = PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
@@ -2374,7 +2396,7 @@ impl HostHeap {
         }
         {
             let flips = FLIPS.lock().unwrap_or_else(|e| e.into_inner());
-            if flips.iter().any(|f| f.heap == own && f.after > finished) {
+            if flips.get(&own).is_some_and(|pending| pending.iter().any(|f| f.after > finished)) {
                 return true;
             }
         }
@@ -2390,7 +2412,7 @@ impl HostHeap {
         if PENDING_LIST_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 {
             return Vec::new();
         }
-        let own = std::ptr::from_ref(self) as usize;
+        let own = self.id;
         let mut pending = PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
         let (mine, rest): (Vec<PendingListFlip>, Vec<PendingListFlip>) =
             pending.drain(..).partition(|p| p.flip.heap == own);
@@ -2467,13 +2489,11 @@ impl HostHeap {
         use std::sync::atomic::Ordering::Relaxed;
         let finished = crate::host::submissions().1;
         let ready: Vec<Flip> = {
-            let mut flips = FLIPS.lock().unwrap_or_else(|e| e.into_inner());
-            if flips.is_empty() {
+            let mut live = FLIPS.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(flips) = live.get_mut(&self.id) else {
                 return 0;
-            }
-            let own = std::ptr::from_ref(self) as usize;
-            let (ready, wait): (Vec<Flip>, Vec<Flip>) =
-                flips.drain(..).partition(|f| f.after <= finished && f.heap == own);
+            };
+            let (ready, wait): (Vec<Flip>, Vec<Flip>) = flips.drain(..).partition(|f| f.after <= finished);
             *flips = wait;
             ready
         };
