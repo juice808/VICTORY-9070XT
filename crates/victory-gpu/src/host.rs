@@ -8706,7 +8706,7 @@ struct Meter {
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
     #[cfg(feature = "diagnostics")]
-    last_present: Option<Instant>,
+    last_present: Option<std::time::Instant>,
     #[cfg(feature = "diagnostics")]
     intervals: Vec<f32>,
 }
@@ -8745,7 +8745,7 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         {
             self.copy_stats_frames += 1;
-            let now = Instant::now();
+            let now = std::time::Instant::now();
             if let Some(last) = self.last_present.replace(now) {
                 self.intervals.push(now.duration_since(last).as_secs_f32() * 1000.0);
             }

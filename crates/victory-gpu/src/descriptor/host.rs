@@ -5995,6 +5995,20 @@ mod bake_flip_tests {
     }
 
     #[test]
+    fn retired_heap_cannot_receive_a_deferred_flip() {
+        let Some(mut heap) = HostHeap::new(true, 1) else { return };
+        let old = heap.id;
+        let flip = || Flip { after: 0, heap: old, index: 0, handle: 0, key: 1, late: None };
+        queue_flip(flip());
+        heap = HostHeap::new(true, 1).unwrap();
+        assert_ne!(heap.id, old);
+        queue_flip(flip());
+        let live = FLIPS.lock().unwrap();
+        assert!(!live.contains_key(&old));
+        assert!(live[&heap.id].is_empty());
+    }
+
+    #[test]
     fn pending_list_flips_promote_once_and_clean_up() {
         let heap = 0xdead_beefusize;
         let id1 = NEXT_PENDING_FLIP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
