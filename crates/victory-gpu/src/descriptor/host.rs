@@ -177,8 +177,8 @@ pub(crate) struct HostHeap {
     too_long: std::sync::atomic::AtomicU32,
     /// View heaps: the bytes per element of the buffer view at each title
     /// slot, for shaders that pick a buffer by an index they compute
-    /// (`victory_shader::emit::SLOT_STRIDES`): an upload buffer of
-    /// `SLOT_STRIDES_COUNT` dwords, its GPU address and its mapping.
+    /// (`victory_shader::emit::SLOT_STRIDES`): an upload buffer, its GPU
+    /// address, and its mapping. Record counts follow the strides.
     strides: Option<(ID3D12Resource, u64, usize)>,
     /// Title slots holding buffer views. Such a view gets its host slot
     /// (and its memory a host copy) only when something reads it: a draw
@@ -1159,12 +1159,12 @@ pub(crate) fn device_removed() -> Option<String> {
 pub(crate) static PLACED_TEXTURE_SLOTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub(crate) static OBJECT_TEXTURE_SLOTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Bytes per element and typed integer format bits of a buffer view, decoded
-/// in a single pass over the view descriptor; `(None, 0)` if not a buffer view.
-fn view_stride_and_kind(view: &View) -> (Option<u32>, u32) {
+/// Bytes per element, typed integer format bits and record count, decoded
+/// in a single pass. Raw views report bytes and other buffer views report elements.
+fn view_metadata(view: &View) -> (Option<u32>, u32, u32) {
     use victory_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};
-    let Some((stride, raw, format)) = view_elements(view) else {
-        return (None, 0);
+    let Some((stride, raw, format, elements)) = buffer_view_elements(view) else {
+        return (None, 0, 0);
     };
     let bytes = if stride > 0 {
         stride
@@ -1182,28 +1182,27 @@ fn view_stride_and_kind(view: &View) -> (Option<u32>, u32) {
     } else {
         0
     };
-    (Some(bytes), kind)
-}
-
-/// Packed [`victory_shader::emit::SLOT_STRIDES`] word for `view`.
-fn view_stride_word(view: &View) -> u32 {
-    let (stride, kind) = view_stride_and_kind(view);
-    stride.unwrap_or(0) | kind
+    let records = if raw { elements.saturating_mul(4) } else { elements };
+    (Some(bytes), kind, records)
 }
 
 #[cfg(test)]
 fn view_stride(view: &View) -> Option<u32> {
-    view_stride_and_kind(view).0
+    view_metadata(view).0
 }
 
 #[cfg(test)]
 fn view_kind(view: &View) -> u32 {
-    view_stride_and_kind(view).1
+    view_metadata(view).1
 }
 
 /// A buffer view's structure stride, whether it is raw, and its format;
 /// `None` if `view` is not a buffer view.
 fn view_elements(view: &View) -> Option<(u32, bool, u32)> {
+    buffer_view_elements(view).map(|(stride, raw, format, _)| (stride, raw, format))
+}
+
+fn buffer_view_elements(view: &View) -> Option<(u32, bool, u32, u32)> {
     const BUFFER: u32 = 1;
     let (words, unordered): (&[u32; 10], bool) = match view {
         View::Shader(_, Some(d)) if d[1] == BUFFER => (d, false),
@@ -1218,11 +1217,11 @@ fn view_elements(view: &View) -> Option<(u32, bool, u32)> {
         if unordered {
             let d = uav_desc(words);
             let b = d.Anonymous.Buffer;
-            (b.StructureByteStride, b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0, d.Format.0 as u32)
+            (b.StructureByteStride, b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0, d.Format.0 as u32, b.NumElements)
         } else {
             let d = srv_desc(words);
             let b = d.Anonymous.Buffer;
-            (b.StructureByteStride, b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0, d.Format.0 as u32)
+            (b.StructureByteStride, b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0, d.Format.0 as u32, b.NumElements)
         }
     })
 }
@@ -1585,7 +1584,10 @@ impl HostHeap {
         ));
         let strides = (!sampler)
             .then(|| {
-                let bytes = u64::from(victory_shader::emit::SLOT_STRIDES_COUNT) * 4;
+                // The strides, then the record counts (`SLOT_COUNTS_AT`).
+                let bytes = u64::from(
+                    victory_shader::emit::SLOT_COUNTS_AT + victory_shader::emit::SLOT_STRIDES_COUNT,
+                ) * 4;
                 let (buffer, data) = host.upload_buffer(bytes)?;
                 // SAFETY: the buffer's whole mapping; a live buffer.
                 let gpu = unsafe {
@@ -2566,7 +2568,7 @@ impl HostHeap {
         }
         self.put(index);
         self.clear_twin(index);
-        self.write_stride(index, 0);
+        self.write_view_metadata(index, 0, 0);
         self.keep(index, None);
     }
 
@@ -2762,8 +2764,8 @@ impl HostHeap {
                 textures.remove(slot);
             }
         }
-        let (stride, kind) = view.map_or((None, 0), view_stride_and_kind);
-        self.write_stride(index, stride.unwrap_or(0) | kind);
+        let (stride, kind, records) = view.map_or((None, 0, 0), view_metadata);
+        self.write_view_metadata(index, stride.unwrap_or(0) | kind, records);
         let was = if stride.is_some() {
             self.buffers.put(index);
             true
@@ -2776,17 +2778,22 @@ impl HostHeap {
         stale
     }
 
-    /// Writes `word` (stride | format kind) for view-heap slot `index` into
+    /// Writes the stride, format kind and record count for view-heap slot `index` into
     /// the host's [`victory_shader::emit::SLOT_STRIDES`] table.
     #[inline]
-    fn write_stride(&self, index: u32, word: u32) {
+    fn write_view_metadata(&self, index: u32, word: u32, records: u32) {
         if let Some((_, _, data)) = &self.strides
             && index < victory_shader::emit::SLOT_STRIDES_COUNT
         {
             // SAFETY: inside the mapping; shaders read it while we write (a
             // single aligned dword: either value is one the slot had, and
             // dynamic slots are exclusively owned until submission finishes).
-            unsafe { (*data as *mut u32).add(index as usize).write_volatile(word) };
+            unsafe {
+                let table = *data as *mut u32;
+                let index = index as usize;
+                table.add(index).write_volatile(word);
+                table.add(victory_shader::emit::SLOT_COUNTS_AT as usize + index).write_volatile(records);
+            }
         }
     }
 
@@ -2817,7 +2824,12 @@ impl HostHeap {
         }
         self.put(index);
         self.twin_made(index, kept.is_some() && twinned(view));
-        self.write_stride(index, if kept.is_some() { view_stride_word(view) } else { 0 });
+        if kept.is_some() {
+            let (stride, kind, records) = view_metadata(view);
+            self.write_view_metadata(index, stride.unwrap_or(0) | kind, records);
+        } else {
+            self.write_view_metadata(index, 0, 0);
+        }
         self.keep(index, kept.flatten());
     }
 
@@ -2850,14 +2862,15 @@ impl HostHeap {
                 }
                 let twin = twinned(&view);
                 let kept = make_twinned(&view, views.slot(at), Some(views.slot(at + 1)))?;
-                let stride_word = view_stride_word(&view);
+                let (stride, kind, records) = view_metadata(&view);
+                let stride_word = stride.unwrap_or(0) | kind;
                 let listed = Listed {
                     kind: crate::draw::view_kind(&view),
                     texture: is_texture_view(&view),
                     ready: (0, 0, false),
                     tabled: None,
                 };
-                views.made.insert(words, ListView { view, at, twin, stride_word, kept, listed });
+                views.made.insert(words, ListView { view, at, twin, stride_word, records, kept, listed });
             }
             let made = &views.made[&words];
             self.copy_from(index, views.slot(made.at));
@@ -2867,7 +2880,7 @@ impl HostHeap {
             } else {
                 self.clear_twin(index);
             }
-            self.write_stride(index, made.stride_word);
+            self.write_view_metadata(index, made.stride_word, made.records);
             self.keep(index, made.kept.clone());
             Some(made.listed)
         })
@@ -2892,7 +2905,7 @@ impl HostHeap {
         } else {
             null_view(self.at(index));
             self.put(index);
-            self.write_stride(index, 0);
+            self.write_view_metadata(index, 0, 0);
         }
         self.clear_twin(index);
         self.keep(index, None);
@@ -2979,7 +2992,7 @@ impl HostHeap {
         self.put(index);
         // (Bound by its handle, not read by index.)
         self.clear_twin(index);
-        self.write_stride(index, 1);
+        self.write_view_metadata(index, 1, elements.saturating_mul(4));
         self.keep(index, Some(buffer.clone()));
     }
 
@@ -2989,7 +3002,7 @@ impl HostHeap {
         null_buffer_view(self.at(index));
         self.put(index);
         self.clear_twin(index);
-        self.write_stride(index, 0);
+        self.write_view_metadata(index, 0, 0);
         self.keep(index, None);
     }
 
@@ -3024,7 +3037,7 @@ impl HostHeap {
         };
         self.put(index);
         self.clear_twin(index);
-        self.write_stride(index, 1);
+        self.write_view_metadata(index, 1, elements.saturating_mul(4));
         self.keep(index, Some(buffer.clone()));
     }
 
@@ -3054,7 +3067,7 @@ impl HostHeap {
         };
         self.put(index);
         self.clear_twin(index);
-        self.write_stride(index, 0);
+        self.write_view_metadata(index, 0, 0);
         self.keep(index, None);
     }
 
@@ -3112,7 +3125,7 @@ impl HostHeap {
             unsafe { host.device.CreateShaderResourceView(buffer, Some(&raw), twin) };
         }
         self.twin_made(index, twin.is_some());
-        self.write_stride(index, 0);
+        self.write_view_metadata(index, 0, 0);
         // After the descriptor: what it showed is let go when nothing shows
         // it any more.
         self.keep(index, holds.then(|| buffer.clone()));
@@ -5847,6 +5860,7 @@ struct ListView {
     at: u32,
     twin: bool,
     stride_word: u32,
+    records: u32,
     kept: Kept,
     listed: Listed,
 }
