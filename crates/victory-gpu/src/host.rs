@@ -149,6 +149,11 @@ pub(crate) fn available_physical_ram() -> Option<u64> {
 /// (By those times everything idle for 2.5 s went from 75 % of the budget
 /// on: 61,000 of them in the first 300 s of session play-1125-0203, at 78 to
 /// 80 %, of which 13,000 were made and uploaded again.)
+pub(crate) fn amd_texture_pressure() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_AMD_TEXTURE_PRESSURE"))
+}
+
 pub(crate) fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
     const KEPT_MS: u64 = 600_000;
     const IDLE_MS: u64 = 5_000;
@@ -157,6 +162,15 @@ pub(crate) fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
         return (IDLE_MS, u64::MAX);
     }
     let share = |percent: u64| budget / 100 * percent;
+    if amd_texture_pressure() {
+        return if used < share(82) {
+            (KEPT_MS, u64::MAX)
+        } else if used < share(90) {
+            (IDLE_MS, used - share(78))
+        } else {
+            (SHORT_MS, used - share(80))
+        };
+    }
     if used < share(88) {
         (KEPT_MS, u64::MAX)
     } else if used < share(95) {
