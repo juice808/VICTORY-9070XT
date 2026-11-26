@@ -590,6 +590,7 @@ unsafe impl Send for Lane {}
 
 /// A read a worker runs.
 struct Job {
+    pages: Option<super::xmem::PageRuns>,
     lane: u64,
     seq: u64,
     request: Request,
@@ -866,7 +867,7 @@ fn work(scheduler: &'static Scheduler) {
         let started = std::time::Instant::now();
         let traced = Traced::start(&job);
         let reading = victory_gpu::timeline::span("streaming: a request");
-        let result = execute(&job.request);
+        let result = execute(&job.request, job.pages.as_ref());
         reading.end();
         walls_request(&job.request, &result, started);
         stream_log::request(&job, started, &result);
@@ -928,14 +929,13 @@ impl Lanes {
             .filter_map(|(&id, l)| Some((l.clock, l.reads.front()?.0, id)))
             .min()?;
         let lane = self.lanes.get_mut(&id)?;
-        let &(seq, Read { request, note }) = lane.reads.front()?;
-        let staging = staging_bytes(&request);
+        let staging = staging_bytes(&lane.reads.front()?.1.request);
         if self.staged > 0 && self.staged + staging > self.staging {
             self.starved = true;
             self.refused += 1;
             return None;
         }
-        lane.reads.pop_front();
+        let (seq, Read { request, note, pages }) = lane.reads.pop_front()?;
         lane.running.insert(seq);
         self.staged += staging;
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
@@ -944,6 +944,7 @@ impl Lanes {
         self.lane_now[class] = lane.clock;
         lane.clock += size;
         Some(Job {
+            pages,
             lane: id,
             seq,
             request,
@@ -991,6 +992,19 @@ impl Lanes {
             match command {
                 Command::Read(mut read) => {
                     read.note.submitted(&read.request, early);
+                    if !early && read.request.options & PAGE_DESTINATION != 0
+                        && !read.request.destination.is_null() && !late_page_lists()
+                    {
+                        let request = &read.request;
+                        let len = if request.options & (ZLIB | BCPACK) == 0 {
+                            request.source_size.min(request.destination_size)
+                        } else {
+                            request.destination_size
+                        } as usize;
+                        let offset = (request.page_offset & 0xffff) as usize;
+                        let pages = read_list(request.destination.cast(), offset, len);
+                        read.pages = super::xmem::resolve_pages(&pages, offset, len);
+                    }
                     lane.reads.push_back((seq, read));
                 }
                 Command::Status(status) => lane.statuses.push_back((seq, status)),
@@ -1123,8 +1137,8 @@ enum Command {
 }
 
 /// An enqueued request, and what the trace knows of it.
-#[derive(Clone, Copy)]
 struct Read {
+    pages: Option<super::xmem::PageRuns>,
     request: Request,
     note: Note,
 }
@@ -1353,7 +1367,7 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
         return;
     };
     let note = Note::enqueued(&request);
-    queue(this, Command::Read(Read { request, note }));
+    queue(this, Command::Read(Read { request, note, pages: None }));
 }
 
 extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
@@ -1424,7 +1438,11 @@ fn queue(this: QueueRef, command: Command) {
         return;
     };
     lane.unsubmitted.push(command);
-    if half_submits() && lane.unsubmitted.len() >= (lane.capacity / 2).max(1) {
+    if half_submits() && lane.unsubmitted.len() >= (lane.capacity / 2).max(1)
+        && (late_page_lists() || !lane.unsubmitted.iter().any(|command| {
+            matches!(command, Command::Read(read) if read.request.options & PAGE_DESTINATION != 0)
+        }))
+    {
         lanes.submit(id, true);
         scheduler.work.notify_all();
     }
@@ -1456,7 +1474,12 @@ extern "system" fn close(this: QueueRef) {
 }
 
 /// Reads, inflates and/or unpacks, and writes one request.
-fn execute(request: &Request) -> Result<(), HRESULT> {
+fn late_page_lists() -> bool {
+    static LATE: OnceLock<bool> = OnceLock::new();
+    *LATE.get_or_init(|| std::env::var_os("VICTORY_PAGE_LIST").is_some_and(|value| value == "late"))
+}
+
+fn execute(request: &Request, pages: Option<&super::xmem::PageRuns>) -> Result<(), HRESULT> {
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| {
         tracing::warn!(
@@ -1485,7 +1508,7 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
             return Err(fail(E_INVALIDARG, "source larger than destination"));
         }
         let size = request.source_size as usize;
-        return into_destination(request, size, |out| read_into(request, out).map(|()| size))
+        return into_destination(request, pages, size, |out| read_into(request, out).map(|()| size))
             .map_err(|hr| fail(hr, "copying"));
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
@@ -1499,7 +1522,7 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     } else {
         source
     };
-    into_destination(request, size, |out| match tables {
+    into_destination(request, pages, size, |out| match tables {
         Some(tables) => bcpack::decode(bc, &source, out, tables)
             .map(|()| out.len())
             .map_err(|e| fail(INVALID_DATA, &e.to_string())),
@@ -1676,6 +1699,7 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
 /// allocation, and otherwise go through a buffer.
 fn into_destination(
     request: &Request,
+    resolved: Option<&super::xmem::PageRuns>,
     len: usize,
     mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
@@ -1697,6 +1721,20 @@ fn into_destination(
             victory_gpu::title_memory_written(request.destination as usize, len, false);
         }
         return filled;
+    }
+    if let Some(pages) = resolved {
+        if let Some(mut window) = pages.window(len) {
+            let result = fill(window.bytes()).map(drop);
+            pages.written(len);
+            return result;
+        }
+        let mut data = vec![0; len];
+        let n = fill(&mut data)?;
+        if !pages.write(&data[..n]) {
+            return Err(E_INVALIDARG);
+        }
+        pages.written(n);
+        return Ok(());
     }
     let offset = (request.page_offset & 0xffff) as usize;
     let list = request.destination.cast();
@@ -2159,7 +2197,7 @@ mod tests {
             let len = PAGE + 100;
             let r = request(PAGE_DESTINATION, at.cast(), len, std::ptr::null(), 0, len);
             let mut runs = 0;
-            let written = into_destination(&r, len, |out| {
+            let written = into_destination(&r, None, len, |out| {
                 runs += 1;
                 out.fill(0xa5);
                 // SAFETY: our own list.
@@ -2173,6 +2211,34 @@ mod tests {
                 xmem::page_window(&[page], 0, PAGE).unwrap().bytes().fill(0);
             }
         }
+    }
+
+    #[test]
+    fn submitted_page_list_is_held_when_the_title_reuses_it() {
+        use crate::modules::xmem;
+        let mut pages = [0usize; 2];
+        let mut count = 2;
+        assert_eq!(xmem::XMemAllocatePhysicalPages(0, &mut count, pages.as_mut_ptr()), 1);
+        let mut list = [pages[0]];
+        let at = list.as_mut_ptr();
+        let request = request(PAGE_DESTINATION, at.cast(), 64, std::ptr::null(), 0, 64);
+        let mut pending = lanes(STAGING);
+        let mut lane = Lane::new(0, 64);
+        lane.unsubmitted.push(Command::Read(Read { request, note: Note::default(), pages: None }));
+        pending.lanes.insert(0, lane);
+        pending.submit(0, false);
+        // SAFETY: this test owns the title's list and may reuse it after submit.
+        unsafe { at.write_volatile(pages[1]) };
+        let job = pending.start().unwrap();
+        let held = job.pages.as_ref().expect("submit resolved the page");
+        let mut untouched = xmem::page_window(&pages[1..], 0, 64).unwrap();
+        untouched.bytes().fill(0);
+        assert_eq!(into_destination(&job.request, Some(held), 64, |out| {
+            out.fill(42);
+            Ok(out.len())
+        }), Ok(()));
+        assert_eq!(held.window(64).unwrap().bytes(), &[42; 64]);
+        assert_eq!(untouched.bytes(), &[0; 64]);
     }
 
     #[test]
@@ -2199,7 +2265,7 @@ mod tests {
             protect(PAGE_READWRITE)
         });
         let r = request(0, at as *mut c_void, plain.len(), file, 0, plain.len());
-        assert_eq!(execute(&r), Ok(()));
+        assert_eq!(execute(&r, None), Ok(()));
         assert_ne!(opener.join().unwrap(), 0);
         // SAFETY: as above, all of it readable.
         assert_eq!(unsafe { std::slice::from_raw_parts(at as *const u8, plain.len()) }, plain);
@@ -2309,7 +2375,7 @@ mod tests {
         (r.destination_size, r.source_size) = (size, size);
         let lane = lanes.lanes.get_mut(&id).unwrap();
         let note = Note::default();
-        lane.unsubmitted.push(Command::Read(Read { request: r, note }));
+        lane.unsubmitted.push(Command::Read(Read { request: r, note, pages: None }));
     }
 
     #[test]

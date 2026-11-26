@@ -833,8 +833,15 @@ pub(crate) fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> boo
     let Some(runs) = runs(pages, offset, data.len()) else {
         return false;
     };
-    let (mut within, mut done) = (offset % PAGE, 0);
-    for (slice, n) in &runs {
+    write_runs(&runs, offset % PAGE, data)
+}
+
+fn write_runs(runs: &[(Slice, usize)], first: usize, data: &[u8]) -> bool {
+    let (mut within, mut done) = (first, 0);
+    for (slice, n) in runs {
+        if done == data.len() {
+            break;
+        }
         let k = (n * PAGE - within).min(data.len() - done);
         if let Some(at) = slice.section.window(slice.index, *n) {
             // SAFETY: committed bytes of the section's view, which `runs`
@@ -886,7 +893,11 @@ impl PageWindow {
 /// reports.
 pub(crate) fn page_window(pages: &[usize], offset: usize, len: usize) -> Option<PageWindow> {
     let runs = runs(pages, offset, len)?;
-    let [(slice, n)] = runs.as_slice() else {
+    window_runs(&runs, offset % PAGE, len)
+}
+
+fn window_runs(runs: &[(Slice, usize)], within: usize, len: usize) -> Option<PageWindow> {
+    let [(slice, n)] = runs else {
         return None;
     };
     let view = match slice.section.window(slice.index, *n) {
@@ -895,9 +906,55 @@ pub(crate) fn page_window(pages: &[usize], offset: usize, len: usize) -> Option<
     };
     Some(PageWindow {
         view,
-        within: offset % PAGE,
+        within,
         len,
     })
+}
+
+/// A submitted destination holds its sections independently of the title's page table.
+pub(crate) struct PageRuns {
+    runs: Vec<(Slice, usize)>,
+    within: usize,
+    len: usize,
+}
+
+pub(crate) fn resolve_pages(pages: &[usize], offset: usize, len: usize) -> Option<PageRuns> {
+    Some(PageRuns { runs: runs(pages, offset, len)?, within: offset % PAGE, len })
+}
+
+impl PageRuns {
+    pub(crate) fn window(&self, len: usize) -> Option<PageWindow> {
+        if len > self.len {
+            return None;
+        }
+        window_runs(&self.runs, self.within, len)
+    }
+
+    pub(crate) fn write(&self, data: &[u8]) -> bool {
+        data.len() <= self.len && write_runs(&self.runs, self.within, data)
+    }
+
+    pub(crate) fn written(&self, len: usize) {
+        let mut left = len.min(self.len);
+        let mut within = self.within;
+        let mut addresses = Vec::new();
+        {
+            let shown = SHOWN.read().unwrap_or_else(|e| e.into_inner());
+            for (slice, count) in &self.runs {
+                for k in 0..*count {
+                    if left == 0 {
+                        break;
+                    }
+                    let bytes = (PAGE - within).min(left);
+                    let page = Slice { section: slice.section.clone(), index: slice.index + k };
+                    addresses.extend(shown.at(&page).into_iter().map(|(at, _)| (at + within, bytes)));
+                    left -= bytes;
+                    within = 0;
+                }
+            }
+        }
+        notify_pages_written(merge_addresses(addresses));
+    }
 }
 
 /// The title addresses that show bytes `[offset, offset + len)` of `pages`
@@ -930,6 +987,10 @@ pub(crate) fn shown_at(pages: &[usize], offset: usize, len: usize) -> Vec<(usize
             pieces.extend(shown.at(slice).into_iter().map(|(at, _)| (at + lo, hi - lo)));
         }
     }
+    merge_addresses(pieces)
+}
+
+fn merge_addresses(mut pieces: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     pieces.sort_unstable();
     let mut runs: Vec<(usize, usize)> = Vec::new();
     for (at, bytes) in pieces {
@@ -952,7 +1013,11 @@ pub(crate) fn pages_written(pages: &[usize], offset: usize, len: usize) {
     if len == 0 {
         return;
     }
-    for (at, bytes) in shown_at(pages, offset, len) {
+    notify_pages_written(shown_at(pages, offset, len));
+}
+
+fn notify_pages_written(addresses: Vec<(usize, usize)>) {
+    for (at, bytes) in addresses {
         if stream_notice() {
             victory_gpu::kernel_will_write(at, bytes);
         } else {
