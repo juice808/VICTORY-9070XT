@@ -4021,6 +4021,21 @@ impl Host {
         })
     }
 
+    /// Whether the host device runs on a software/basic-render adapter (for
+    /// example WARP or a hosted CI runner without a hardware GPU).
+    #[cfg(test)]
+    pub(crate) fn is_software(&self) -> bool {
+        let Some(adapter) = self.adapter.as_ref() else {
+            return true;
+        };
+        // SAFETY: plain DXGI query on a live adapter.
+        let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
+            return true;
+        };
+        desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0
+            || (desc.VendorId == 0x1414 && desc.DeviceId == 0x8c)
+    }
+
     /// A new list, open for recording.
     pub(crate) fn new_list(&self) -> windows::core::Result<HostList> {
         #[cfg(feature = "diagnostics")]
