@@ -215,7 +215,7 @@ pub fn builder_bounds() -> bool {
 ///   which half has a lane (where every lane has one).
 ///   64 the dwords of one console load read by one call for every four
 ///   (not on unless asked: `127` is every pass with it).
-///   Add 128 for redundant barriers or 256 for loop-invariant code motion.
+///   Add 128 for redundant adjacent and read-after-read barriers or 256 for loop-invariant code motion.
 ///
 /// Part of the translation: the shader cache keys on it (`victory-gpu`'s
 /// does).
@@ -277,7 +277,7 @@ fn parse_set(value: Option<&str>, unset: u32, all: u32) -> u32 {
             None => v.parse().ok(),
         });
     parsed.map_or(unset, |n| n & all)
-///   Add 128 for redundant barriers or 256 for loop-invariant code motion.
+///   Add 128 for redundant adjacent and read-after-read barriers or 256 for loop-invariant code motion.
 }
 
 /// Everything a translation depends on besides the container: the
