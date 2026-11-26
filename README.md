@@ -6,7 +6,7 @@ An experimental AMD RDNA 3 / RDNA 4 performance and compatibility cross-fork of 
 
 ## Provenance (where each piece came from)
 
-This branch (`perf/amd-crossfork`) starts from **`DoubleGhosty/cool_fox`** (`f4b48ad`) and integrates fixes across several community forks and PRs:
+This repository (`main` / `perf/amd-crossfork`) starts from **`DoubleGhosty/cool_fox`** (`f4b48ad`) and integrates fixes across several community forks and PRs:
 
 - **Upstream foundation — [Marvisak/VIctory](https://github.com/Marvisak/VIctory) & [fxceless/victory-fork](https://github.com/fxceless/victory-fork)**
   - Title PE loader, Xbox system HLE modules, Direct3D 12 host back end, shader translator, and offline tooling (`shaders`, `translate`, `replay`).
@@ -32,7 +32,7 @@ This branch (`perf/amd-crossfork`) starts from **`DoubleGhosty/cool_fox`** (`f4b
 Requirements: Windows 10/11 x64, AVX2 CPU, D3D12 GPU with Shader Model 6.6 and Mesh Shaders, pinned Rust toolchain (`rust-toolchain.toml`), and MSVC C++ build tools with Windows SDK.
 
 ```powershell
-git clone https://github.com/fngneto/VICTORY-9070XT
+git clone https://github.com/juice808/VICTORY-9070XT
 cd VICTORY-9070XT
 copy victory.example.toml victory.toml   # set game_dir, cache_dir, data_dir OUTSIDE this folder
 cargo build --locked --profile diag -p victory --features diagnostics

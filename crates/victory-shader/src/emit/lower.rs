@@ -1,6 +1,6 @@
 //! IR to DXIL, one machine instruction at a time (decision 0003).
 //!
-//! Every register dword is an `i32` (SCC an `i1`); float o.is_some_and(|p| matches!(p.root, RootType::ResourceHeap | RootType::Table));erations bitcast
+//! Every register dword is an `i32` (SCC an `i1`); float operations bitcast
 //! their operands. Lane masks exist only as the per-lane booleans of
 //! structurisation; branches and guards are built from them. A value the
 //! emitter cannot express is `Missing` with a reason, and only fails the
@@ -6620,9 +6620,13 @@ impl<'a> Lower<'a> {
         (first, props, image, uav, used)
         };
         let src = Source::Loaded { load: site, first };
-        // A buffer picked from the heap: its record count from the host's
-        // table, no size query ([`slot_counts`]).
-        let table_count = if image.is_none() {
+        let counted = image.is_none()
+            && inst
+                .write(Reg::S(code + first + 2))
+                .is_some_and(|v| self.read_as_number(v));
+        // A buffer picked from the heap or table whose record count is read:
+        // read from the host's table instead of a size query ([`slot_counts`]).
+        let table_count = if counted {
             self.slot_count(&src)?
         } else {
             None
