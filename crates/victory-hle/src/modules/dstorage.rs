@@ -1199,6 +1199,29 @@ fn list_hash(request: &Request) -> u64 {
     })
 }
 
+fn offset_of_destination(request: &Request) -> usize {
+    (request.page_offset & 0xffff) as usize
+}
+
+/// A page or its mapped window can become available after a temporary failure.
+fn write_pages_with_retry(mut write: impl FnMut() -> bool, offset: usize, len: usize) -> bool {
+    static RETRIES: OnceLock<u32> = OnceLock::new();
+    let retries = *RETRIES.get_or_init(|| {
+        std::env::var("VICTORY_DSTORAGE_RETRIES").ok().and_then(|v| v.parse().ok()).unwrap_or(12)
+    });
+    if write() {
+        return true;
+    }
+    for attempt in 0..retries {
+        std::thread::sleep(std::time::Duration::from_millis((2u64 << attempt.min(6)).min(128)));
+        if write() {
+            tracing::info!(offset, len, tries = attempt + 1, "dstorage: physical pages written after a retry");
+            return true;
+        }
+    }
+    false
+}
+
 /// The page numbers a request's list holds now.
 fn list_of(request: &Request) -> Option<Vec<usize>> {
     (request.options & PAGE_DESTINATION != 0 && !request.destination.is_null()).then(|| {
@@ -1730,13 +1753,13 @@ fn into_destination(
         }
         let mut data = vec![0; len];
         let n = fill(&mut data)?;
-        if !pages.write(&data[..n]) {
+        if !write_pages_with_retry(|| pages.write(&data[..n]), offset_of_destination(request), len) {
             return Err(E_INVALIDARG);
         }
         pages.written(n);
         return Ok(());
     }
-    let offset = (request.page_offset & 0xffff) as usize;
+    let offset = offset_of_destination(request);
     let list = request.destination.cast();
     let mut pages = page_list(list, offset, len);
     // The title sees its destination through the pages its list names: if
@@ -1778,26 +1801,9 @@ fn into_pages(
     }
     let mut data = vec![0; len];
     let n = fill(&mut data)?;
-    // A page the title has just made, or a view the host refuses for a moment (commit
-    // or address space short while a load maps many at once), can come right a little
-    // later: tried again before the request fails (`VICTORY_DSTORAGE_RETRIES`, default 12,
-    // about 1.5 s in all).
-    static RETRIES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    let retries = *RETRIES.get_or_init(|| {
-        std::env::var("VICTORY_DSTORAGE_RETRIES").ok().and_then(|v| v.parse().ok()).unwrap_or(12)
-    });
-    let mut written = super::xmem::write_physical(pages, offset, &data[..n]);
-    let mut tries = 0;
-    while !written && tries < retries {
-        std::thread::sleep(std::time::Duration::from_millis((2u64 << tries.min(6)).min(128)));
-        tries += 1;
-        written = super::xmem::write_physical(pages, offset, &data[..n]);
-    }
+    let written = write_pages_with_retry(|| super::xmem::write_physical(pages, offset, &data[..n]), offset, len);
     if written {
         super::xmem::pages_written(pages, offset, n);
-        if tries > 0 {
-            tracing::info!(offset, len, tries, "dstorage: a destination's physical pages written after a retry");
-        }
         Ok(())
     } else {
         let known = super::xmem::pages_known(pages, offset, len);
